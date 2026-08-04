@@ -3,6 +3,7 @@ import numpy as np
 from pathlib import Path
 from sklearn.preprocessing import LabelEncoder
 from sklearn.model_selection import train_test_split
+from sklearn.metrics import precision_recall_fscore_support
 
 import torch
 import torch.nn as nn
@@ -27,66 +28,9 @@ VAL_SIZE = 0.25
 
 # Hyperparameter search candidates
 SEARCH_CONFIGS = [
-    {"name": "tiny_32", "hidden_layers": [32], "dropout_rate": 0.1, "batch_size": 128, "epochs": 80, "learning_rate": 1e-3, "weight_decay": 1e-4, "early_stopping_patience": 10, "activation": "relu"},
-    {"name": "tiny_64", "hidden_layers": [64], "dropout_rate": 0.2, "batch_size": 128, "epochs": 100, "learning_rate": 1e-3, "weight_decay": 1e-4, "early_stopping_patience": 12, "activation": "relu"},
-    {"name": "tiny_64_32", "hidden_layers": [64, 32], "dropout_rate": 0.2, "batch_size": 128, "epochs": 100, "learning_rate": 2e-3, "weight_decay": 1e-4, "early_stopping_patience": 12, "activation": "relu"},
-    {"name": "tiny_128_32", "hidden_layers": [128, 32], "dropout_rate": 0.25, "batch_size": 128, "epochs": 100, "learning_rate": 1e-3, "weight_decay": 1e-4, "early_stopping_patience": 12, "activation": "leaky_relu"},
-    {"name": "tiny_deep", "hidden_layers": [128, 64, 32, 16], "dropout_rate": 0.25, "batch_size": 128, "epochs": 120, "learning_rate": 5e-4, "weight_decay": 1e-4, "early_stopping_patience": 15, "activation": "relu"},
 
-    {"name": "baseline_relu", "hidden_layers": [128, 64], "dropout_rate": 0.3, "batch_size": 64, "epochs": 120, "learning_rate": 1e-3, "weight_decay": 1e-4, "early_stopping_patience": 15, "activation": "relu"},
-    {"name": "baseline_leaky", "hidden_layers": [128, 64], "dropout_rate": 0.3, "batch_size": 64, "epochs": 120, "learning_rate": 1e-3, "weight_decay": 1e-4, "early_stopping_patience": 15, "activation": "leaky_relu"},
-    {"name": "baseline_gelu", "hidden_layers": [128, 64], "dropout_rate": 0.3, "batch_size": 64, "epochs": 120, "learning_rate": 1e-3, "weight_decay": 1e-4, "early_stopping_patience": 15, "activation": "gelu"},
-    {"name": "baseline_low_dropout", "hidden_layers": [128, 64], "dropout_rate": 0.1, "batch_size": 64, "epochs": 120, "learning_rate": 1e-3, "weight_decay": 1e-4, "early_stopping_patience": 15, "activation": "relu"},
-    {"name": "baseline_high_dropout", "hidden_layers": [128, 64], "dropout_rate": 0.6, "batch_size": 64, "epochs": 150, "learning_rate": 5e-4, "weight_decay": 5e-4, "early_stopping_patience": 20, "activation": "relu"},
+    {"name": "very_large_batch", "hidden_layers": [2048, 1024, 512], "dropout_rate": 0.4, "batch_size": 512, "epochs": 250, "learning_rate": 2e-3, "weight_decay": 3e-4, "early_stopping_patience": 25, "activation": "gelu"}
 
-    {"name": "medium_256_128", "hidden_layers": [256, 128], "dropout_rate": 0.3, "batch_size": 64, "epochs": 150, "learning_rate": 5e-4, "weight_decay": 1e-4, "early_stopping_patience": 18, "activation": "relu"},
-    {"name": "medium_256_128_64", "hidden_layers": [256, 128, 64], "dropout_rate": 0.35, "batch_size": 64, "epochs": 150, "learning_rate": 5e-4, "weight_decay": 1e-4, "early_stopping_patience": 18, "activation": "leaky_relu"},
-    {"name": "medium_256_256_128", "hidden_layers": [256, 256, 128], "dropout_rate": 0.3, "batch_size": 64, "epochs": 160, "learning_rate": 3e-4, "weight_decay": 1e-4, "early_stopping_patience": 20, "activation": "gelu"},
-    {"name": "medium_384_192_96", "hidden_layers": [384, 192, 96], "dropout_rate": 0.3, "batch_size": 64, "epochs": 160, "learning_rate": 5e-4, "weight_decay": 2e-4, "early_stopping_patience": 20, "activation": "leaky_relu"},
-    {"name": "medium_512_128", "hidden_layers": [512, 128], "dropout_rate": 0.35, "batch_size": 64, "epochs": 180, "learning_rate": 3e-4, "weight_decay": 1e-4, "early_stopping_patience": 20, "activation": "relu"},
-
-    {"name": "bottleneck_512_256_128", "hidden_layers": [512, 256, 128], "dropout_rate": 0.25, "batch_size": 64, "epochs": 150, "learning_rate": 5e-4, "weight_decay": 1e-4, "early_stopping_patience": 18, "activation": "leaky_relu"},
-    {"name": "bottleneck_512_128_32", "hidden_layers": [512, 128, 32], "dropout_rate": 0.3, "batch_size": 64, "epochs": 160, "learning_rate": 3e-4, "weight_decay": 2e-4, "early_stopping_patience": 20, "activation": "gelu"},
-    {"name": "bottleneck_1024_256_64", "hidden_layers": [1024, 256, 64], "dropout_rate": 0.35, "batch_size": 32, "epochs": 180, "learning_rate": 2e-4, "weight_decay": 2e-4, "early_stopping_patience": 20, "activation": "leaky_relu"},
-    {"name": "hourglass_256_64_256", "hidden_layers": [256, 64, 256], "dropout_rate": 0.3, "batch_size": 64, "epochs": 160, "learning_rate": 3e-4, "weight_decay": 1e-4, "early_stopping_patience": 18, "activation": "gelu"},
-    {"name": "hourglass_512_128_512_128", "hidden_layers": [512, 128, 512, 128], "dropout_rate": 0.35, "batch_size": 32, "epochs": 180, "learning_rate": 2e-4, "weight_decay": 2e-4, "early_stopping_patience": 22, "activation": "leaky_relu"},
-
-    {"name": "wide_512_512", "hidden_layers": [512, 512], "dropout_rate": 0.3, "batch_size": 64, "epochs": 180, "learning_rate": 3e-4, "weight_decay": 1e-4, "early_stopping_patience": 20, "activation": "relu"},
-    {"name": "wide_512_512_256", "hidden_layers": [512, 512, 256], "dropout_rate": 0.35, "batch_size": 32, "epochs": 180, "learning_rate": 3e-4, "weight_decay": 1e-4, "early_stopping_patience": 20, "activation": "leaky_relu"},
-    {"name": "wide_768_384_192", "hidden_layers": [768, 384, 192], "dropout_rate": 0.35, "batch_size": 32, "epochs": 200, "learning_rate": 2e-4, "weight_decay": 2e-4, "early_stopping_patience": 22, "activation": "gelu"},
-    {"name": "wide_1024_512_256", "hidden_layers": [1024, 512, 256], "dropout_rate": 0.4, "batch_size": 32, "epochs": 200, "learning_rate": 2e-4, "weight_decay": 2e-4, "early_stopping_patience": 22, "activation": "leaky_relu"},
-    {"name": "wide_1024_1024_512", "hidden_layers": [1024, 1024, 512], "dropout_rate": 0.4, "batch_size": 32, "epochs": 220, "learning_rate": 1e-4, "weight_decay": 3e-4, "early_stopping_patience": 25, "activation": "gelu"},
-
-    {"name": "deep_256", "hidden_layers": [256, 256, 256, 256], "dropout_rate": 0.35, "batch_size": 32, "epochs": 200, "learning_rate": 2e-4, "weight_decay": 2e-4, "early_stopping_patience": 22, "activation": "relu"},
-    {"name": "deep_funnel", "hidden_layers": [512, 384, 256, 128, 64], "dropout_rate": 0.35, "batch_size": 32, "epochs": 220, "learning_rate": 2e-4, "weight_decay": 2e-4, "early_stopping_patience": 25, "activation": "leaky_relu"},
-    {"name": "deep_gelu", "hidden_layers": [512, 512, 256, 256, 128], "dropout_rate": 0.4, "batch_size": 32, "epochs": 220, "learning_rate": 1e-4, "weight_decay": 3e-4, "early_stopping_patience": 25, "activation": "gelu"},
-    {"name": "deep_constant_512", "hidden_layers": [512, 512, 512, 512], "dropout_rate": 0.4, "batch_size": 32, "epochs": 240, "learning_rate": 1e-4, "weight_decay": 3e-4, "early_stopping_patience": 25, "activation": "leaky_relu"},
-    {"name": "deep_zigzag", "hidden_layers": [512, 256, 512, 256, 128], "dropout_rate": 0.4, "batch_size": 32, "epochs": 220, "learning_rate": 1e-4, "weight_decay": 2e-4, "early_stopping_patience": 25, "activation": "gelu"},
-
-    {"name": "regularized_light", "hidden_layers": [512, 256, 128], "dropout_rate": 0.45, "batch_size": 64, "epochs": 200, "learning_rate": 3e-4, "weight_decay": 5e-4, "early_stopping_patience": 20, "activation": "relu"},
-    {"name": "regularized_medium", "hidden_layers": [1024, 512, 256], "dropout_rate": 0.5, "batch_size": 32, "epochs": 220, "learning_rate": 2e-4, "weight_decay": 1e-3, "early_stopping_patience": 25, "activation": "leaky_relu"},
-    {"name": "regularized_hard", "hidden_layers": [1024, 512, 256, 128], "dropout_rate": 0.6, "batch_size": 32, "epochs": 250, "learning_rate": 1e-4, "weight_decay": 5e-3, "early_stopping_patience": 30, "activation": "gelu"},
-    {"name": "almost_no_regularization", "hidden_layers": [1024, 512, 256], "dropout_rate": 0.05, "batch_size": 64, "epochs": 180, "learning_rate": 3e-4, "weight_decay": 1e-6, "early_stopping_patience": 20, "activation": "leaky_relu"},
-    {"name": "no_dropout_test", "hidden_layers": [512, 256, 128], "dropout_rate": 0.0, "batch_size": 64, "epochs": 180, "learning_rate": 5e-4, "weight_decay": 1e-4, "early_stopping_patience": 18, "activation": "relu"},
-
-    {"name": "small_batch_8", "hidden_layers": [512, 256, 128], "dropout_rate": 0.35, "batch_size": 8, "epochs": 180, "learning_rate": 1e-4, "weight_decay": 2e-4, "early_stopping_patience": 20, "activation": "leaky_relu"},
-    {"name": "small_batch_16", "hidden_layers": [1024, 512, 256], "dropout_rate": 0.4, "batch_size": 16, "epochs": 200, "learning_rate": 1e-4, "weight_decay": 2e-4, "early_stopping_patience": 22, "activation": "gelu"},
-    {"name": "large_batch_128", "hidden_layers": [512, 256, 128], "dropout_rate": 0.3, "batch_size": 128, "epochs": 200, "learning_rate": 1e-3, "weight_decay": 1e-4, "early_stopping_patience": 20, "activation": "relu"},
-    {"name": "large_batch_256", "hidden_layers": [1024, 512, 256], "dropout_rate": 0.35, "batch_size": 256, "epochs": 220, "learning_rate": 2e-3, "weight_decay": 2e-4, "early_stopping_patience": 25, "activation": "leaky_relu"},
-    {"name": "very_large_batch", "hidden_layers": [2048, 1024, 512], "dropout_rate": 0.4, "batch_size": 512, "epochs": 250, "learning_rate": 2e-3, "weight_decay": 3e-4, "early_stopping_patience": 25, "activation": "gelu"},
-
-    {"name": "high_lr_test", "hidden_layers": [256, 128, 64], "dropout_rate": 0.35, "batch_size": 64, "epochs": 120, "learning_rate": 5e-3, "weight_decay": 1e-4, "early_stopping_patience": 10, "activation": "relu"},
-    {"name": "very_high_lr_test", "hidden_layers": [128, 64], "dropout_rate": 0.4, "batch_size": 128, "epochs": 100, "learning_rate": 1e-2, "weight_decay": 1e-4, "early_stopping_patience": 8, "activation": "relu"},
-    {"name": "low_lr_test", "hidden_layers": [1024, 512, 256], "dropout_rate": 0.3, "batch_size": 32, "epochs": 300, "learning_rate": 5e-5, "weight_decay": 1e-4, "early_stopping_patience": 30, "activation": "leaky_relu"},
-    {"name": "very_low_lr_test", "hidden_layers": [2048, 1024, 512, 256], "dropout_rate": 0.3, "batch_size": 32, "epochs": 400, "learning_rate": 1e-5, "weight_decay": 1e-4, "early_stopping_patience": 35, "activation": "gelu"},
-
-    {"name": "deli_1453", "hidden_layers": [2048, 1024, 512, 256, 128], "dropout_rate": 0.25, "batch_size": 64, "epochs": 200, "learning_rate": 5e-4, "weight_decay": 1e-4, "early_stopping_patience": 20, "activation": "leaky_relu"},
-    {"name": "deli_1453_v2", "hidden_layers": [4096, 2048, 1024, 512, 256, 128], "dropout_rate": 0.25, "batch_size": 64, "epochs": 400, "learning_rate": 1e-5, "weight_decay": 1e-4, "early_stopping_patience": 15, "activation": "leaky_relu"},
-    {"name": "deli_1453_v3", "hidden_layers": [4096, 4096, 2048, 1024, 512, 256], "dropout_rate": 0.4, "batch_size": 16, "epochs": 350, "learning_rate": 5e-5, "weight_decay": 3e-4, "early_stopping_patience": 30, "activation": "gelu"},
-    {"name": "deli_1453_v4", "hidden_layers": [8192, 4096, 2048, 1024, 512, 256, 128], "dropout_rate": 0.5, "batch_size": 8, "epochs": 400, "learning_rate": 2e-5, "weight_decay": 5e-4, "early_stopping_patience": 35, "activation": "leaky_relu"},
-    {"name": "deli_1453_v5", "hidden_layers": [8192, 8192, 4096, 2048, 1024, 512], "dropout_rate": 0.55, "batch_size": 4, "epochs": 500, "learning_rate": 1e-5, "weight_decay": 1e-3, "early_stopping_patience": 40, "activation": "gelu"},
-    {"name": "deli_1453_hourglass", "hidden_layers": [4096, 1024, 256, 1024, 4096, 512], "dropout_rate": 0.5, "batch_size": 8, "epochs": 400, "learning_rate": 2e-5, "weight_decay": 5e-4, "early_stopping_patience": 35, "activation": "leaky_relu"},
-    {"name": "deli_1453_zigzag", "hidden_layers": [2048, 512, 2048, 512, 1024, 256, 128], "dropout_rate": 0.45, "batch_size": 16, "epochs": 350, "learning_rate": 5e-5, "weight_decay": 3e-4, "early_stopping_patience": 30, "activation": "gelu"}
 ]
 
 # Global seed for reproducibility
@@ -288,6 +232,32 @@ print("=" * 60)
 
 loss_fn = nn.CrossEntropyLoss()
 
+
+def evaluate_classification_metrics(model, data_loader, device):
+    """Return weighted precision, recall and F1 score."""
+    y_true = []
+    y_pred = []
+
+    model.eval()
+    with torch.no_grad():
+        for X_batch, y_batch in data_loader:
+            X_batch = X_batch.to(device)
+            y_batch = y_batch.to(device)
+
+            outputs = model(X_batch)
+            _, predicted = torch.max(outputs.data, 1)
+
+            y_true.extend(y_batch.cpu().numpy())
+            y_pred.extend(predicted.cpu().numpy())
+
+    precision, recall, f1, _ = precision_recall_fscore_support(
+        y_true,
+        y_pred,
+        average="weighted",
+        zero_division=0,
+    )
+    return precision, recall, f1
+
 # Build data loaders once for the fixed splits
 # (train_dataset, val_dataset, test_dataset are already initialized)
 
@@ -405,6 +375,9 @@ for config in SEARCH_CONFIGS:
             test_correct += (predicted == y_batch).sum().item()
 
     test_acc = test_correct / test_total
+    test_precision, test_recall, test_f1 = evaluate_classification_metrics(
+        model, test_loader, DEVICE
+    )
 
     train_correct_final = 0
     train_total_final = 0
@@ -419,7 +392,11 @@ for config in SEARCH_CONFIGS:
 
     train_acc_final = train_correct_final / train_total_final
 
-    print(f"  Result -> val_acc={val_acc:.4f}, test_acc={test_acc:.4f}, train_acc={train_acc_final:.4f}")
+    print(
+        f"  Result -> val_acc={val_acc:.4f}, test_acc={test_acc:.4f}, "
+        f"train_acc={train_acc_final:.4f}, precision={test_precision:.4f}, "
+        f"recall={test_recall:.4f}, f1={test_f1:.4f}"
+    )
 
     trial_result = {
         "name": config["name"],
@@ -432,6 +409,9 @@ for config in SEARCH_CONFIGS:
         "val_acc": val_acc,
         "test_acc": test_acc,
         "train_acc": train_acc_final,
+        "precision": test_precision,
+        "recall": test_recall,
+        "f1": test_f1,
     }
 
     if best_result is None or trial_result["val_acc"] > best_result["val_acc"] + 1e-6:
@@ -481,6 +461,9 @@ with torch.no_grad():
         test_total += y_batch.size(0)
         test_correct += (predicted == y_batch).sum().item()
 test_acc = test_correct / test_total
+test_precision, test_recall, test_f1 = evaluate_classification_metrics(
+    best_model, test_loader, DEVICE
+)
 
 train_correct_final = 0
 train_total_final = 0
@@ -497,6 +480,9 @@ train_acc_final = train_correct_final / train_total_final
 print(f"\nBest Validation Accuracy: {val_acc:.4f}")
 print(f"Test Accuracy: {test_acc:.4f}")
 print(f"Train Accuracy: {train_acc_final:.4f}")
+print(f"Test Precision: {test_precision:.4f}")
+print(f"Test Recall: {test_recall:.4f}")
+print(f"Test F1 Score: {test_f1:.4f}")
 
 # ============================================
 # 7. PLOTS
@@ -577,6 +563,9 @@ with open(OUTPUT_DIR / "training_summary.txt", "w") as f:
     f.write(f"  Validation Accuracy: {val_acc:.4f}\n")
     f.write(f"  Train Accuracy: {train_acc_final:.4f}\n")
     f.write(f"  Test Accuracy: {test_acc:.4f}\n")
+    f.write(f"  Test Precision: {test_precision:.4f}\n")
+    f.write(f"  Test Recall: {test_recall:.4f}\n")
+    f.write(f"  Test F1 Score: {test_f1:.4f}\n")
 
 print(f"Summary saved: {OUTPUT_DIR / 'training_summary.txt'}")
 
