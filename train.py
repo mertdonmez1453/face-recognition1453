@@ -1,4 +1,5 @@
 import os
+import cv2
 import numpy as np
 from pathlib import Path
 from sklearn.preprocessing import LabelEncoder
@@ -8,28 +9,48 @@ from sklearn.metrics import precision_recall_fscore_support
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 # ============================================
-# HYPERPARAMETERS (USER CAN MODIFY)
+# HYPERPARAMETERS 
 # ============================================
 
-# Model architecture
-HIDDEN_LAYERS = [128,64]  # MLP hidden layers
-ACTIVATION = "relu"
-DROPOUT_RATE = 0.5
+# Input image shape for the CNN
+INPUT_SHAPE = (3, 224, 224)
+
+# CNN architecture
+CNN_CONFIG = {
+    "conv_channels": [64, 128, 256, 512],
+    "kernel_sizes": [3, 3, 3, 3],
+    "fc_dim": 512,
+    "dropout_rate": 0.2,
+}
 
 # Training parameters
 TEST_SIZE = 0.2
 VAL_SIZE = 0.25
 
-# Hyperparameter search candidates
-SEARCH_CONFIGS = [
 
-    {"name": "very_large_batch", "hidden_layers": [2048, 1024, 512], "dropout_rate": 0.4, "batch_size": 512, "epochs": 250, "learning_rate": 2e-3, "weight_decay": 3e-4, "early_stopping_patience": 25, "activation": "gelu"}
+# Hyperparameter search candidates / experiment scenarios
+SEARCH_CONFIGS = [
+    {
+        "name": "light_aug",
+        "conv_channels": [64, 128, 256, 512],
+        "kernel_sizes": [3, 3, 3, 3],
+        "fc_dim": 512,
+        "dropout_rate": 0.2,
+        "batch_size": 16,
+        "epochs": 150,
+        "learning_rate": 1.8e-4,
+        "weight_decay": 1e-4,
+        "early_stopping_patience": 8,
+        "label_smoothing": 0.0,
+        "augment_train": True,
+        "augment_strength": 0.08,
+    },
 
 ]
 
@@ -39,6 +60,7 @@ np.random.seed(SEED)
 torch.manual_seed(SEED)
 if torch.cuda.is_available():
     torch.cuda.manual_seed_all(SEED)
+    torch.backends.cudnn.benchmark = True
 
 # Device
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -52,15 +74,18 @@ OUTPUT_DIR = Path("outputs")
 OUTPUT_DIR.mkdir(exist_ok=True)
 
 print("=" * 60)
-print("MLP Training - Raw Images (48x48x3)")
+print("CNN Training - Frame-wise classifier")
 print("=" * 60)
-print(f"\nHYPERPARAMETERS:")
-print(f"  Hidden layers: {HIDDEN_LAYERS}")
-print(f"  Activation: {ACTIVATION}")
-print(f"  Dropout: {DROPOUT_RATE}")
+print("\nHYPERPARAMETERS:")
+print(f"  Input shape: {INPUT_SHAPE}")
+print(f"  CNN config: {CNN_CONFIG}")
 print("Hyperparameter search candidates:")
 for cfg in SEARCH_CONFIGS:
-    print(f"  - {cfg['name']}: hidden={cfg['hidden_layers']}, dropout={cfg['dropout_rate']}, batch={cfg['batch_size']}, epochs={cfg['epochs']}, lr={cfg['learning_rate']}, wd={cfg['weight_decay']}")
+    print(
+        f"  - {cfg['name']}: conv={cfg['conv_channels']}, fc={cfg['fc_dim']}, "
+        f"dropout={cfg['dropout_rate']}, batch={cfg['batch_size']}, epochs={cfg['epochs']}, "
+        f"lr={cfg['learning_rate']}, wd={cfg['weight_decay']}"
+    )
 
 # ============================================
 # 1. LOAD DATA
@@ -71,11 +96,30 @@ print("1. LOAD DATA")
 print("=" * 60)
 
 # Load images.npy with memory mapping and labels.txt
-images = np.load("images.npy", mmap_mode="r")  # Shape: (N, 224, 224, 3)
+images = np.load("images.npy", mmap_mode="r")
 with open("labels.txt", "r") as f:
     labels = [line.strip() for line in f.readlines()]
 
+if len(labels) != len(images):
+    raise ValueError(f"Label count ({len(labels)}) does not match image count ({len(images)}).")
+
+# Ensure images are in float32 and normalized to [0, 1]
+if images.dtype != np.float32:
+    images = images.astype(np.float32)
+if images.max() > 1.0:
+    images = images / 255.0
+
+# Ensure all images are resized to 224x224 for CNN input
+if images.ndim == 4 and images.shape[1:] != (224, 224, 3):
+    resized_images = []
+    for img in images:
+        img = cv2.resize(img.astype(np.float32), (224, 224), interpolation=cv2.INTER_LINEAR)
+        resized_images.append(img)
+    images = np.stack(resized_images, axis=0)
+
 print(f"Images memory-mapped: {images.shape}")
+print(f"Data type: {images.dtype}")
+print(f"Value range: [{images.min():.3f}, {images.max():.3f}]")
 print(f"Labels loaded: {len(labels)} samples")
 print(f"First 5 labels: {labels[:5]}")
 print(f"Unique labels: {len(np.unique(labels))}")
@@ -115,108 +159,147 @@ train_idx, val_idx, y_train, y_val = train_test_split(
     shuffle=True,
 )
 
-print(f"Train: {len(train_idx)} ({100*len(train_idx)/len(images):.1f}%)")
-print(f"Val:   {len(val_idx)} ({100*len(val_idx)/len(images):.1f}%)")
-print(f"Test:  {len(test_idx)} ({100*len(test_idx)/len(images):.1f}%)")
+print(f"Train: {len(train_idx)} ({100 * len(train_idx) / len(images):.1f}%)")
+print(f"Val:   {len(val_idx)} ({100 * len(val_idx) / len(images):.1f}%)")
+print(f"Test:  {len(test_idx)} ({100 * len(test_idx) / len(images):.1f}%)")
 
-# Memory-efficient chunked computation of mean & std on Train Set
-def compute_mean_std_chunked(mmap_images, indices, chunk_size=500):
+
+def compute_mean_std_chunked(mmap_images, indices, target_size=(224, 224), chunk_size=200):
     total_sum = 0.0
     total_sq_sum = 0.0
     num_elements = 0
-    img_size = np.prod(mmap_images.shape[1:])
-    
+
     for i in range(0, len(indices), chunk_size):
         chunk_indices = indices[i : i + chunk_size]
-        chunk = mmap_images[chunk_indices].astype(np.float64)
-        total_sum += chunk.sum()
-        total_sq_sum += (chunk ** 2).sum()
-        num_elements += len(chunk_indices) * img_size
-        
+        chunk = []
+        for idx in chunk_indices:
+            img = np.array(mmap_images[idx], dtype=np.float64)
+            if img.shape[:2] != target_size:
+                img = cv2.resize(img, (target_size[1], target_size[0]), interpolation=cv2.INTER_LINEAR)
+            chunk.append(img)
+
+        chunk_array = np.stack(chunk, axis=0)
+        total_sum += chunk_array.sum()
+        total_sq_sum += (chunk_array ** 2).sum()
+        num_elements += chunk_array.size
+
     mean = total_sum / num_elements
     var = (total_sq_sum / num_elements) - (mean ** 2)
     std = np.sqrt(max(var, 0.0))
     return mean, std
 
-def compute_min_max_chunked(mmap_images, indices, mean, std, chunk_size=500):
-    min_val = float('inf')
-    max_val = float('-inf')
+
+def compute_min_max_chunked(mmap_images, indices, mean, std, target_size=(224, 224), chunk_size=200):
+    min_val = float("inf")
+    max_val = float("-inf")
+
     for i in range(0, len(indices), chunk_size):
         chunk_indices = indices[i : i + chunk_size]
-        chunk = mmap_images[chunk_indices].astype(np.float32)
-        chunk_norm = (chunk - mean) / (std + 1e-8)
+        chunk = []
+        for idx in chunk_indices:
+            img = np.array(mmap_images[idx], dtype=np.float32)
+            if img.shape[:2] != target_size:
+                img = cv2.resize(img, (target_size[1], target_size[0]), interpolation=cv2.INTER_LINEAR)
+            chunk.append(img)
+
+        chunk_array = np.stack(chunk, axis=0)
+        chunk_norm = (chunk_array - mean) / (std + 1e-8)
         min_val = min(min_val, chunk_norm.min())
         max_val = max(max_val, chunk_norm.max())
+
     return min_val, max_val
 
+
 print("Calculating normalization statistics from Train set...")
-mean, std = compute_mean_std_chunked(images, train_idx, chunk_size=500)
-min_val, max_val = compute_min_max_chunked(images, train_idx, mean, std)
+mean, std = compute_mean_std_chunked(images, train_idx, target_size=(224, 224), chunk_size=200)
+min_val, max_val = compute_min_max_chunked(images, train_idx, mean, std, target_size=(224, 224), chunk_size=200)
 print(f"Data normalized: mean={mean:.4f}, std={std:.4f}")
 print(f"After norm (Train) - min={min_val:.4f}, max={max_val:.4f}")
 
-# Define the custom Dataset
+
 class FaceDataset(torch.utils.data.Dataset):
-    def __init__(self, mmap_images, indices, labels, mean, std):
+    def __init__(self, mmap_images, indices, labels, mean, std, target_size=(224, 224), augment=False, augment_strength=0.0):
         self.mmap_images = mmap_images
         self.indices = indices
         self.labels = labels
         self.mean = mean
         self.std = std
-        self.input_dim = np.prod(mmap_images.shape[1:])
+        self.target_size = target_size
+        self.augment = augment
+        self.augment_strength = augment_strength
 
     def __len__(self):
         return len(self.indices)
 
     def __getitem__(self, idx):
         real_idx = self.indices[idx]
-        img = np.array(self.mmap_images[real_idx], dtype=np.float32).flatten()
+        img = np.array(self.mmap_images[real_idx], dtype=np.float32)
+        if img.shape[:2] != self.target_size:
+            img = cv2.resize(img, (self.target_size[1], self.target_size[0]), interpolation=cv2.INTER_LINEAR)
+
+        if self.augment:
+            if np.random.rand() < 0.5:
+                img = np.fliplr(img)
+            if self.augment_strength > 0.0:
+                brightness_scale = 1.0 + self.augment_strength * np.random.uniform(-1.0, 1.0)
+                img = np.clip(img * brightness_scale, 0.0, 1.0)
+
+        img = img.transpose(2, 0, 1)
         img_norm = (img - self.mean) / (self.std + 1e-8)
         label = self.labels[idx]
         return torch.tensor(img_norm, dtype=torch.float32), torch.tensor(label, dtype=torch.long)
 
-train_dataset = FaceDataset(images, train_idx, y_train, mean, std)
-val_dataset = FaceDataset(images, val_idx, y_val, mean, std)
-test_dataset = FaceDataset(images, test_idx, y_test, mean, std)
 
-print(f"DataLoaders and Datasets created")
+train_dataset = FaceDataset(images, train_idx, y_train, mean, std, target_size=(224, 224), augment=False)
+val_dataset = FaceDataset(images, val_idx, y_val, mean, std, target_size=(224, 224), augment=False)
+test_dataset = FaceDataset(images, test_idx, y_test, mean, std, target_size=(224, 224), augment=False)
+
+print("DataLoaders and Datasets created")
 
 # ============================================
-# 4. BUILD MLP MODEL
+# 4. BUILD CNN MODEL
 # ============================================
 
 print("\n" + "=" * 60)
-print("4. BUILD MLP MODEL")
+print("4. BUILD CNN MODEL")
 print("=" * 60)
 
-class MLPModel(nn.Module):
-    def __init__(self, input_dim, hidden_layers, num_classes, dropout_rate=0.3):
-        super(MLPModel, self).__init__()
-        layers = []
-        
-        # Input -> First hidden
-        layers.append(nn.Linear(input_dim, hidden_layers[0]))
-        layers.append(nn.BatchNorm1d(hidden_layers[0]))
-        layers.append(nn.ReLU())
-        layers.append(nn.Dropout(dropout_rate))
-        
-        # Hidden -> Hidden
-        for i in range(len(hidden_layers) - 1):
-            layers.append(nn.Linear(hidden_layers[i], hidden_layers[i+1]))
-            layers.append(nn.BatchNorm1d(hidden_layers[i+1]))
-            layers.append(nn.ReLU())
-            layers.append(nn.Dropout(dropout_rate))
-        
-        # Last hidden -> Output
-        layers.append(nn.Linear(hidden_layers[-1], num_classes))
-        
-        self.network = nn.Sequential(*layers)
-    
-    def forward(self, x):
-        return self.network(x)
 
-input_dim = train_dataset.input_dim
-model = MLPModel(input_dim, HIDDEN_LAYERS, num_classes, DROPOUT_RATE)
+class CNNModel(nn.Module):
+    def __init__(self, input_shape, conv_channels, kernel_sizes, fc_dim, num_classes, dropout_rate=0.3):
+        super(CNNModel, self).__init__()
+        self.input_shape = input_shape
+        in_channels = input_shape[0]
+
+        layers = []
+        for out_channels, kernel_size in zip(conv_channels, kernel_sizes):
+            layers.append(nn.Conv2d(in_channels, out_channels, kernel_size=kernel_size, padding=1))
+            layers.append(nn.BatchNorm2d(out_channels))
+            layers.append(nn.ReLU(inplace=True))
+            layers.append(nn.Conv2d(out_channels, out_channels, kernel_size=kernel_size, padding=1))
+            layers.append(nn.BatchNorm2d(out_channels))
+            layers.append(nn.ReLU(inplace=True))
+            layers.append(nn.MaxPool2d(2))
+            in_channels = out_channels
+
+        self.feature_extractor = nn.Sequential(*layers)
+        self.global_pool = nn.AdaptiveAvgPool2d((4, 4))
+        self.flatten = nn.Flatten()
+        self.classifier = nn.Sequential(
+            nn.Linear(in_channels * 4 * 4, fc_dim),
+            nn.ReLU(inplace=True),
+            nn.Dropout(dropout_rate),
+            nn.Linear(fc_dim, num_classes),
+        )
+
+    def forward(self, x):
+        x = self.feature_extractor(x)
+        x = self.global_pool(x)
+        x = self.flatten(x)
+        return self.classifier(x)
+
+
+model = CNNModel(INPUT_SHAPE, CNN_CONFIG["conv_channels"], CNN_CONFIG["kernel_sizes"], CNN_CONFIG["fc_dim"], num_classes, CNN_CONFIG["dropout_rate"])
 model = model.to(DEVICE)
 
 print("\nModel architecture:")
@@ -229,9 +312,6 @@ print(model)
 print("\n" + "=" * 60)
 print("5. HYPERPARAMETER SEARCH")
 print("=" * 60)
-
-loss_fn = nn.CrossEntropyLoss()
-
 
 def evaluate_classification_metrics(model, data_loader, device):
     """Return weighted precision, recall and F1 score."""
@@ -258,33 +338,54 @@ def evaluate_classification_metrics(model, data_loader, device):
     )
     return precision, recall, f1
 
-# Build data loaders once for the fixed splits
-# (train_dataset, val_dataset, test_dataset are already initialized)
-
-best_result = None
 
 for config in SEARCH_CONFIGS:
     print(f"\nRunning trial: {config['name']}")
 
-    train_loader = DataLoader(train_dataset, batch_size=config["batch_size"], shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=config["batch_size"], shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=config["batch_size"], shuffle=False)
+    train_dataset_cfg = FaceDataset(
+        images,
+        train_idx,
+        y_train,
+        mean,
+        std,
+        target_size=(224, 224),
+        augment=config.get("augment_train", False),
+        augment_strength=config.get("augment_strength", 0.0),
+    )
+    val_dataset_cfg = FaceDataset(images, val_idx, y_val, mean, std, target_size=(224, 224), augment=False)
+    test_dataset_cfg = FaceDataset(images, test_idx, y_test, mean, std, target_size=(224, 224), augment=False)
 
-    model = MLPModel(input_dim, config["hidden_layers"], num_classes, config["dropout_rate"])
+    train_loader = DataLoader(train_dataset_cfg, batch_size=config["batch_size"], shuffle=True)
+    val_loader = DataLoader(val_dataset_cfg, batch_size=config["batch_size"], shuffle=False)
+    test_loader = DataLoader(test_dataset_cfg, batch_size=config["batch_size"], shuffle=False)
+
+    model = CNNModel(
+        INPUT_SHAPE,
+        config["conv_channels"],
+        config["kernel_sizes"],
+        config["fc_dim"],
+        num_classes,
+        config["dropout_rate"],
+    )
     model = model.to(DEVICE)
 
-    optimizer = optim.Adam(model.parameters(), lr=config["learning_rate"], weight_decay=config["weight_decay"])
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5)
+    optimizer = optim.AdamW(model.parameters(), lr=config["learning_rate"], weight_decay=config["weight_decay"])
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=5)
+    loss_fn = nn.CrossEntropyLoss(label_smoothing=config.get("label_smoothing", 0.0))
 
     train_losses = []
     val_losses = []
     train_accs = []
     val_accs = []
+    val_f1s = []
+    val_precisions = []
+    val_recalls = []
 
-    best_val_loss = float('inf')
+    best_val_loss = float("inf")
     best_val_acc = 0.0
     patience_counter = 0
     best_state = None
+    best_result = None
 
     for epoch in range(config["epochs"]):
         model.train()
@@ -337,10 +438,32 @@ for config in SEARCH_CONFIGS:
         train_accs.append(train_acc)
         val_accs.append(val_acc)
 
+        val_predictions = []
+        val_targets = []
+        with torch.no_grad():
+            for X_batch_val, y_batch_val in val_loader:
+                X_batch_val = X_batch_val.to(DEVICE)
+                y_batch_val = y_batch_val.to(DEVICE)
+                outputs_val = model(X_batch_val)
+                _, predicted_val = torch.max(outputs_val.data, 1)
+                val_predictions.extend(predicted_val.cpu().numpy())
+                val_targets.extend(y_batch_val.cpu().numpy())
+
+        val_precision, val_recall, val_f1, _ = precision_recall_fscore_support(
+            val_targets,
+            val_predictions,
+            average="weighted",
+            zero_division=0,
+        )
+        val_precisions.append(val_precision)
+        val_recalls.append(val_recall)
+        val_f1s.append(val_f1)
+
         print(
             f"  Epoch [{epoch + 1}/{config['epochs']}] - "
             f"train_loss={train_loss:.4f}, val_loss={val_loss:.4f}, "
-            f"train_acc={train_acc:.4f}, val_acc={val_acc:.4f}"
+            f"train_acc={train_acc:.4f}, val_acc={val_acc:.4f}, "
+            f"val_f1={val_f1:.4f}"
         )
 
         acc_gap = train_acc - val_acc
@@ -353,12 +476,15 @@ for config in SEARCH_CONFIGS:
             best_val_loss = val_loss
             best_val_acc = val_acc
             patience_counter = 0
-            best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         else:
             patience_counter += 1
             if patience_counter >= config["early_stopping_patience"]:
                 print(f"  Early stopping at epoch {epoch + 1}")
                 break
+
+    if best_state is None:
+        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
     model.load_state_dict(best_state)
     model.eval()
@@ -375,9 +501,7 @@ for config in SEARCH_CONFIGS:
             test_correct += (predicted == y_batch).sum().item()
 
     test_acc = test_correct / test_total
-    test_precision, test_recall, test_f1 = evaluate_classification_metrics(
-        model, test_loader, DEVICE
-    )
+    test_precision, test_recall, test_f1 = evaluate_classification_metrics(model, test_loader, DEVICE)
 
     train_correct_final = 0
     train_total_final = 0
@@ -392,10 +516,11 @@ for config in SEARCH_CONFIGS:
 
     train_acc_final = train_correct_final / train_total_final
 
+    current_val_f1 = val_f1s[-1] if val_f1s else float("nan")
     print(
-        f"  Result -> val_acc={val_acc:.4f}, test_acc={test_acc:.4f}, "
-        f"train_acc={train_acc_final:.4f}, precision={test_precision:.4f}, "
-        f"recall={test_recall:.4f}, f1={test_f1:.4f}"
+        f"  Result -> val_acc={val_acc:.4f}, val_f1={current_val_f1:.4f}, "
+        f"test_acc={test_acc:.4f}, train_acc={train_acc_final:.4f}, "
+        f"precision={test_precision:.4f}, recall={test_recall:.4f}, f1={test_f1:.4f}"
     )
 
     trial_result = {
@@ -406,6 +531,9 @@ for config in SEARCH_CONFIGS:
         "val_losses": val_losses,
         "train_accs": train_accs,
         "val_accs": val_accs,
+        "val_f1s": val_f1s,
+        "val_precisions": val_precisions,
+        "val_recalls": val_recalls,
         "val_acc": val_acc,
         "test_acc": test_acc,
         "train_acc": train_acc_final,
@@ -419,6 +547,7 @@ for config in SEARCH_CONFIGS:
 
 print(f"\nBest trial: {best_result['name']}")
 print(f"Best validation accuracy: {best_result['val_acc']:.4f}")
+print(f"Best validation F1: {best_result['val_f1s'][-1]:.4f}")
 
 # ============================================
 # 6. LOAD BEST MODEL AND TEST
@@ -428,7 +557,14 @@ print("\n" + "=" * 60)
 print("6. TEST RESULTS")
 print("=" * 60)
 
-best_model = MLPModel(input_dim, best_result["config"]["hidden_layers"], num_classes, best_result["config"]["dropout_rate"])
+best_model = CNNModel(
+    INPUT_SHAPE,
+    best_result["config"]["conv_channels"],
+    best_result["config"]["kernel_sizes"],
+    best_result["config"]["fc_dim"],
+    num_classes,
+    best_result["config"]["dropout_rate"],
+)
 best_model = best_model.to(DEVICE)
 best_model.load_state_dict(best_result["state_dict"])
 best_model.eval()
@@ -478,6 +614,7 @@ with torch.no_grad():
 train_acc_final = train_correct_final / train_total_final
 
 print(f"\nBest Validation Accuracy: {val_acc:.4f}")
+print(f"Best Validation F1: {best_result['val_f1s'][-1]:.4f}")
 print(f"Test Accuracy: {test_acc:.4f}")
 print(f"Train Accuracy: {train_acc_final:.4f}")
 print(f"Test Precision: {test_precision:.4f}")
@@ -524,8 +661,8 @@ print("\n" + "=" * 60)
 print("8. SAVE MODEL")
 print("=" * 60)
 
-torch.save(best_model.state_dict(), OUTPUT_DIR / "mlp_model.pth")
-print(f"Model saved: {OUTPUT_DIR / 'mlp_model.pth'}")
+torch.save(best_model.state_dict(), OUTPUT_DIR / "cnn_model.pth")
+print(f"Model saved: {OUTPUT_DIR / 'cnn_model.pth'}")
 
 torch.save(best_model.state_dict(), OUTPUT_DIR / "best_model.pth")
 print(f"Best model saved: {OUTPUT_DIR / 'best_model.pth'}")
@@ -541,17 +678,21 @@ print(f"Label encoder saved: {OUTPUT_DIR / 'label_encoder.pkl'}")
 
 with open(OUTPUT_DIR / "training_summary.txt", "w") as f:
     f.write("=" * 60 + "\n")
-    f.write("MLP Training Summary\n")
+    f.write("CNN Training Summary\n")
     f.write("=" * 60 + "\n\n")
 
     f.write("BEST CONFIGURATION:\n")
     f.write(f"  Name: {best_result['name']}\n")
-    f.write(f"  Hidden layers: {best_result['config']['hidden_layers']}\n")
+    f.write(f"  Conv channels: {best_result['config']['conv_channels']}\n")
+    f.write(f"  FC dim: {best_result['config']['fc_dim']}\n")
     f.write(f"  Dropout: {best_result['config']['dropout_rate']}\n")
     f.write(f"  Batch size: {best_result['config']['batch_size']}\n")
     f.write(f"  Epochs: {best_result['config']['epochs']}\n")
     f.write(f"  Learning rate: {best_result['config']['learning_rate']}\n")
-    f.write(f"  Weight decay: {best_result['config']['weight_decay']}\n\n")
+    f.write(f"  Weight decay: {best_result['config']['weight_decay']}\n")
+    f.write(f"  Label smoothing: {best_result['config'].get('label_smoothing', 0.0)}\n")
+    f.write(f"  Augment train: {best_result['config'].get('augment_train', False)}\n")
+    f.write(f"  Augment strength: {best_result['config'].get('augment_strength', 0.0)}\n\n")
 
     f.write("DATA:\n")
     f.write(f"  Train: {len(train_idx)}\n")
@@ -561,6 +702,7 @@ with open(OUTPUT_DIR / "training_summary.txt", "w") as f:
 
     f.write("RESULTS:\n")
     f.write(f"  Validation Accuracy: {val_acc:.4f}\n")
+    f.write(f"  Validation F1: {best_result['val_f1s'][-1]:.4f}\n")
     f.write(f"  Train Accuracy: {train_acc_final:.4f}\n")
     f.write(f"  Test Accuracy: {test_acc:.4f}\n")
     f.write(f"  Test Precision: {test_precision:.4f}\n")

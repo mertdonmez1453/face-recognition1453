@@ -1,75 +1,79 @@
 import os
 import cv2
 import numpy as np
+from numpy.lib.format import open_memmap
 
-# Load raw images (48x48x3), normalize, save to .npy
+# Create a 224x224 RGB dataset and save it as .npy + labels.txt
 
 dataset_dir = "datasets/Faces-Datasets"
-images = []
+output_npy = "images.npy"
+output_labels = "labels.txt"
+image_size = (224, 224)
+
+print("=" * 50)
+print("Loading raw images and resizing to 224x224")
+print("=" * 50)
+
+if not os.path.isdir(dataset_dir):
+    raise FileNotFoundError(f"Dataset directory not found: {dataset_dir}")
+
+# First pass: collect valid image paths and labels without keeping all images in memory
+image_paths = []
 labels = []
 
-print("=" * 50)
-print("Loading Raw Images (48x48x3)")
-print("=" * 50)
-
-# Count total people
-total_people = len([d for d in os.listdir(dataset_dir) 
-                    if os.path.isdir(os.path.join(dataset_dir, d))])
-current_person = 0
-
-# Load images
 for person_name in sorted(os.listdir(dataset_dir)):
     person_path = os.path.join(dataset_dir, person_name)
     if not os.path.isdir(person_path):
         continue
 
-    current_person += 1
-    person_images = 0
-
     for img_name in sorted(os.listdir(person_path)):
         img_path = os.path.join(person_path, img_name)
-        
-        # Read image
         img = cv2.imread(img_path)
         if img is None:
             continue
 
-        # BGR to RGB
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        
-        # Resize to 48x48
-        img = cv2.resize(img, (48, 48))
-
-        # Normalize: 0-255 to 0-1
-        img = img.astype(np.float32) / 255.0
-
-        images.append(img)
+        image_paths.append(img_path)
         labels.append(person_name)
-        person_images += 1
 
-    print(f"[{current_person}/{total_people}] {person_name}: {person_images} images")
+if not image_paths:
+    raise ValueError("No images were found.")
 
-# Convert to numpy array
-images_array = np.stack(images, axis=0)  # Shape: (N, 48, 48, 3)
-print(f"\nTotal images: {images_array.shape}")
+num_images = len(image_paths)
+print(f"Found {num_images} valid images")
 print(f"Classes: {len(np.unique(labels))}")
 
-# Save to .npy
+# Create a memory-mapped .npy file directly on disk to avoid huge RAM usage
+images_array = open_memmap(
+    output_npy,
+    mode="w+",
+    dtype=np.float32,
+    shape=(num_images, image_size[0], image_size[1], 3),
+)
+
+for idx, img_path in enumerate(image_paths):
+    img = cv2.imread(img_path)
+    if img is None:
+        continue
+
+    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    img = cv2.resize(img, (image_size[1], image_size[0]), interpolation=cv2.INTER_LINEAR)
+    img = img.astype(np.float32) / 255.0
+    images_array[idx] = img
+
+    if (idx + 1) % 1000 == 0:
+        print(f"Processed {idx + 1}/{num_images} images")
+
+images_array.flush()
+
 print("\n" + "=" * 50)
-print("Saving to .NPY")
+print("Saving labels")
 print("=" * 50)
 
-np.save("images.npy", images_array)
-print(f"OK - images.npy saved: {images_array.shape}")
-
-# Save labels to text file
-with open("labels.txt", "w") as f:
+with open(output_labels, "w") as f:
     f.write("\n".join(labels))
-print(f"OK - labels.txt saved: {len(labels)} labels")
+print(f"OK - {output_labels} saved: {len(labels)} labels")
 
 print("\n" + "=" * 50)
 print("DONE!")
 print("=" * 50)
-
-
 
