@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
+from torchvision import models
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -33,25 +34,26 @@ CNN_CONFIG = {
 TEST_SIZE = 0.2
 VAL_SIZE = 0.25
 
+# Transfer learning / pretrained model defaults
+IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)[:, None, None]
+IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)[:, None, None]
 
 # Hyperparameter search candidates / experiment scenarios
 SEARCH_CONFIGS = [
     {
-        "name": "light_aug",
-        "conv_channels": [64, 128, 256, 512],
-        "kernel_sizes": [3, 3, 3, 3],
-        "fc_dim": 512,
-        "dropout_rate": 0.2,
-        "batch_size": 16,
-        "epochs": 150,
-        "learning_rate": 1.8e-4,
-        "weight_decay": 1e-4,
+        "name": "transfer_efficientnet_b0",
+        "model_type": "transfer",
+        "model_name": "efficientnet_b0",
+        "freeze_base": True,
+        "batch_size": 8,
+        "epochs": 200,
+        "learning_rate": 1e-4,
+        "weight_decay": 2e-4,
         "early_stopping_patience": 8,
         "label_smoothing": 0.0,
         "augment_train": True,
         "augment_strength": 0.08,
     },
-
 ]
 
 # Global seed for reproducibility
@@ -74,18 +76,23 @@ OUTPUT_DIR = Path("outputs")
 OUTPUT_DIR.mkdir(exist_ok=True)
 
 print("=" * 60)
-print("CNN Training - Frame-wise classifier")
 print("=" * 60)
 print("\nHYPERPARAMETERS:")
 print(f"  Input shape: {INPUT_SHAPE}")
 print(f"  CNN config: {CNN_CONFIG}")
 print("Hyperparameter search candidates:")
 for cfg in SEARCH_CONFIGS:
-    print(
-        f"  - {cfg['name']}: conv={cfg['conv_channels']}, fc={cfg['fc_dim']}, "
-        f"dropout={cfg['dropout_rate']}, batch={cfg['batch_size']}, epochs={cfg['epochs']}, "
-        f"lr={cfg['learning_rate']}, wd={cfg['weight_decay']}"
-    )
+    if cfg["model_type"] == "transfer":
+        print(
+            f"  - {cfg['name']}: transfer={cfg['model_name']}, freeze_base={cfg['freeze_base']}, "
+            f"batch={cfg['batch_size']}, epochs={cfg['epochs']}, lr={cfg['learning_rate']}, wd={cfg['weight_decay']}"
+        )
+    else:
+        print(
+            f"  - {cfg['name']}: conv={cfg['conv_channels']}, fc={cfg['fc_dim']}, "
+            f"dropout={cfg['dropout_rate']}, batch={cfg['batch_size']}, epochs={cfg['epochs']}, "
+            f"lr={cfg['learning_rate']}, wd={cfg['weight_decay']}"
+        )
 
 # ============================================
 # 1. LOAD DATA
@@ -218,12 +225,12 @@ print(f"After norm (Train) - min={min_val:.4f}, max={max_val:.4f}")
 
 
 class FaceDataset(torch.utils.data.Dataset):
-    def __init__(self, mmap_images, indices, labels, mean, std, target_size=(224, 224), augment=False, augment_strength=0.0):
+    def __init__(self, mmap_images, indices, labels, normalize_mean, normalize_std, target_size=(224, 224), augment=False, augment_strength=0.0):
         self.mmap_images = mmap_images
         self.indices = indices
         self.labels = labels
-        self.mean = mean
-        self.std = std
+        self.normalize_mean = normalize_mean
+        self.normalize_std = normalize_std
         self.target_size = target_size
         self.augment = augment
         self.augment_strength = augment_strength
@@ -245,7 +252,7 @@ class FaceDataset(torch.utils.data.Dataset):
                 img = np.clip(img * brightness_scale, 0.0, 1.0)
 
         img = img.transpose(2, 0, 1)
-        img_norm = (img - self.mean) / (self.std + 1e-8)
+        img_norm = (img - self.normalize_mean) / (self.normalize_std + 1e-8)
         label = self.labels[idx]
         return torch.tensor(img_norm, dtype=torch.float32), torch.tensor(label, dtype=torch.long)
 
@@ -299,11 +306,68 @@ class CNNModel(nn.Module):
         return self.classifier(x)
 
 
-model = CNNModel(INPUT_SHAPE, CNN_CONFIG["conv_channels"], CNN_CONFIG["kernel_sizes"], CNN_CONFIG["fc_dim"], num_classes, CNN_CONFIG["dropout_rate"])
-model = model.to(DEVICE)
+def build_transfer_model(model_name, num_classes, freeze_base=True):
+    if model_name == "resnet18":
+        model = models.resnet18(pretrained=True)
+        in_features = model.fc.in_features
+        model.fc = nn.Linear(in_features, num_classes)
+        if freeze_base:
+            for name, param in model.named_parameters():
+                if "fc" not in name:
+                    param.requires_grad = False
+    elif model_name == "resnet34":
+        model = models.resnet34(pretrained=True)
+        in_features = model.fc.in_features
+        model.fc = nn.Linear(in_features, num_classes)
+        if freeze_base:
+            for name, param in model.named_parameters():
+                if "fc" not in name:
+                    param.requires_grad = False
+    elif model_name == "resnet50":
+        model = models.resnet50(pretrained=True)
+        in_features = model.fc.in_features
+        model.fc = nn.Linear(in_features, num_classes)
+        if freeze_base:
+            for name, param in model.named_parameters():
+                if "fc" not in name:
+                    param.requires_grad = False
+    elif model_name == "mobilenet_v2":
+        model = models.mobilenet_v2(pretrained=True)
+        in_features = model.classifier[1].in_features
+        model.classifier[1] = nn.Linear(in_features, num_classes)
+        if freeze_base:
+            for name, param in model.named_parameters():
+                if "classifier" not in name:
+                    param.requires_grad = False
+    elif model_name == "efficientnet_b0":
+        model = models.efficientnet_b0(pretrained=True)
+        in_features = model.classifier[1].in_features
+        model.classifier[1] = nn.Linear(in_features, num_classes)
+        if freeze_base:
+            for name, param in model.named_parameters():
+                if "classifier" not in name:
+                    param.requires_grad = False
+    else:
+        raise ValueError(f"Unsupported transfer model: {model_name}")
+    return model
 
-print("\nModel architecture:")
-print(model)
+
+def build_model(config, input_shape, num_classes):
+    if config["model_type"] == "transfer":
+        return build_transfer_model(config["model_name"], num_classes, freeze_base=config.get("freeze_base", True))
+    elif config["model_type"] == "custom":
+        return CNNModel(
+            input_shape,
+            config["conv_channels"],
+            config["kernel_sizes"],
+            config["fc_dim"],
+            num_classes,
+            config["dropout_rate"],
+        )
+    else:
+        raise ValueError(f"Unknown model_type: {config['model_type']}")
+
+print("\nModel architecture and transfer learning support ready")
 
 # ============================================
 # 5. TRAIN WITH HYPERPARAMETER SEARCH
@@ -342,31 +406,31 @@ def evaluate_classification_metrics(model, data_loader, device):
 for config in SEARCH_CONFIGS:
     print(f"\nRunning trial: {config['name']}")
 
+    if config["model_type"] == "transfer":
+        normalize_mean = IMAGENET_MEAN
+        normalize_std = IMAGENET_STD
+    else:
+        normalize_mean = mean
+        normalize_std = std
+
     train_dataset_cfg = FaceDataset(
         images,
         train_idx,
         y_train,
-        mean,
-        std,
+        normalize_mean,
+        normalize_std,
         target_size=(224, 224),
         augment=config.get("augment_train", False),
         augment_strength=config.get("augment_strength", 0.0),
     )
-    val_dataset_cfg = FaceDataset(images, val_idx, y_val, mean, std, target_size=(224, 224), augment=False)
-    test_dataset_cfg = FaceDataset(images, test_idx, y_test, mean, std, target_size=(224, 224), augment=False)
+    val_dataset_cfg = FaceDataset(images, val_idx, y_val, normalize_mean, normalize_std, target_size=(224, 224), augment=False)
+    test_dataset_cfg = FaceDataset(images, test_idx, y_test, normalize_mean, normalize_std, target_size=(224, 224), augment=False)
 
     train_loader = DataLoader(train_dataset_cfg, batch_size=config["batch_size"], shuffle=True)
     val_loader = DataLoader(val_dataset_cfg, batch_size=config["batch_size"], shuffle=False)
     test_loader = DataLoader(test_dataset_cfg, batch_size=config["batch_size"], shuffle=False)
 
-    model = CNNModel(
-        INPUT_SHAPE,
-        config["conv_channels"],
-        config["kernel_sizes"],
-        config["fc_dim"],
-        num_classes,
-        config["dropout_rate"],
-    )
+    model = build_model(config, INPUT_SHAPE, num_classes)
     model = model.to(DEVICE)
 
     optimizer = optim.AdamW(model.parameters(), lr=config["learning_rate"], weight_decay=config["weight_decay"])
@@ -557,22 +621,22 @@ print("\n" + "=" * 60)
 print("6. TEST RESULTS")
 print("=" * 60)
 
-best_model = CNNModel(
-    INPUT_SHAPE,
-    best_result["config"]["conv_channels"],
-    best_result["config"]["kernel_sizes"],
-    best_result["config"]["fc_dim"],
-    num_classes,
-    best_result["config"]["dropout_rate"],
-)
+best_model = build_model(best_result["config"], INPUT_SHAPE, num_classes)
 best_model = best_model.to(DEVICE)
 best_model.load_state_dict(best_result["state_dict"])
 best_model.eval()
 
+best_normalize_mean = IMAGENET_MEAN if best_result["config"]["model_type"] == "transfer" else mean
+best_normalize_std = IMAGENET_STD if best_result["config"]["model_type"] == "transfer" else std
+
 # Re-evaluate best model on train/val/test
-val_loader = DataLoader(val_dataset, batch_size=best_result["config"]["batch_size"], shuffle=False)
-test_loader = DataLoader(test_dataset, batch_size=best_result["config"]["batch_size"], shuffle=False)
-train_loader = DataLoader(train_dataset, batch_size=best_result["config"]["batch_size"], shuffle=False)
+val_dataset_best = FaceDataset(images, val_idx, y_val, best_normalize_mean, best_normalize_std, target_size=(224, 224), augment=False)
+test_dataset_best = FaceDataset(images, test_idx, y_test, best_normalize_mean, best_normalize_std, target_size=(224, 224), augment=False)
+train_dataset_best = FaceDataset(images, train_idx, y_train, best_normalize_mean, best_normalize_std, target_size=(224, 224), augment=False)
+
+val_loader = DataLoader(val_dataset_best, batch_size=best_result["config"]["batch_size"], shuffle=False)
+test_loader = DataLoader(test_dataset_best, batch_size=best_result["config"]["batch_size"], shuffle=False)
+train_loader = DataLoader(train_dataset_best, batch_size=best_result["config"]["batch_size"], shuffle=False)
 
 val_correct = 0
 val_total = 0
