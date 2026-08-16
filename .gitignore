@@ -8,6 +8,7 @@ datasets
 labels.txt
 *.npy
 demo_samples
+results
 
 # C extensions
 *.so
